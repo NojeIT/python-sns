@@ -1,0 +1,273 @@
+from datetime import datetime
+from pathlib import Path
+import socket
+import time
+import openpyxl
+import getpass
+import pandas as pd
+import paramiko
+from paramiko.ssh_exception import (
+    AuthenticationException,
+    NoValidConnectionsError,
+    SSHException,
+)
+import concurrent
+import requests
+from stormshield.sns.sslclient import SSLClient
+import urllib3
+
+# 1. Masquer les avertissements SSL et ignorer la vérification du certificat
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+_old_request = requests.Session.request
+
+
+def _unverified_request(*args, **kwargs):
+    kwargs["verify"] = False
+    return _old_request(*args, **kwargs)
+
+
+requests.Session.request = _unverified_request
+
+
+# ==========================================
+# CONFIGURATION GLOBALE
+# ==========================================
+REPORT_DIR = Path("reports")
+CONNECT_TIMEOUT = 10
+DEFAULT_API_PORT = 443
+DEFAULT_SSH_PORT = 22
+MAX_WORKERS = 10
+
+def connexion_ssh(hostname, user, passwd, commande, port_ssh):
+    """Établit une connexion SSH à un hôte distant et exécute une commande."""
+    client_ssh = paramiko.SSHClient()
+    client_ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    try:
+        try:
+            # 1ère tentative avec le port configuré
+            client_ssh.connect(
+                hostname=hostname,
+                username=user,
+                password=passwd,
+                timeout=10,
+                port=port_ssh,
+            )
+        except (TimeoutError, socket.timeout, NoValidConnectionsError, OSError):
+            # Si le port initial est différent de 22 et qu'il ne répond pas, on tente le port 22
+            if port_ssh != 22:
+                print("Erreur de port SSH : retour sur ssh (22)")
+                client_ssh.connect(
+                    hostname=hostname,
+                    username=user,
+                    password=passwd,
+                    timeout=10,
+                    port=22,
+                )
+            else:
+                raise
+        stdin, stdout, stderr = client_ssh.exec_command(commande)
+        output = stdout.read().decode("utf-8", errors="replace").strip()
+        return output
+
+    except AuthenticationException:
+        return "Erreur SSH : Échec authentification"
+    except NoValidConnectionsError:
+        return "Erreur SSH : Port fermé/injoignable"
+    except (TimeoutError, socket.timeout):
+        return "Erreur SSH : Timeout"
+    except (SSHException, OSError) as exc:
+        return f"Erreur SSH : {exc}"
+    finally:
+        client_ssh.close()
+
+def traiter_firewall(fw):
+    """Se connecte à un firewall spécifique (API + SSH) et récupère ses infos."""
+    ip = fw["ip"]
+    port = fw.get("port", DEFAULT_API_PORT)
+    user = fw["user"]
+    password = fw["password"]
+    port_ssh = fw.get("port_ssh", DEFAULT_SSH_PORT)
+
+    # 1. Initialisation du dictionnaire de résultat et du chrono
+    result = {
+        "Hote": ip,
+        "Port API": port,
+        "Port SSH": port_ssh,
+        "Statut": "ERREUR",
+        "Nom": "",
+        "Model": "",
+        "Version": "",
+        "SN": "",
+        "HA": "",
+        "Licence": "",
+        "Detail Erreur": "",
+    }
+
+    start_time = time.monotonic()
+    client = None
+    print(f"\n--- Démarrage de l'analyse pour {ip} ---")
+
+    try:
+        # 2. Partie API
+        client = SSLClient(
+            host=ip,
+            port=port,
+            user=user,
+            password=password,
+            sslverifyhost=False,
+        )
+
+        # Propriétés système
+        response = client.send_command("SYSTEM PROPERTY")
+        if response and response.data:
+            res_sys = response.data.get("Result", {})
+            result["Model"] = res_sys.get("Model", "Inconnu")
+            result["Version"] = res_sys.get("Version", "Inconnue")
+            result["SN"] = res_sys.get(
+                "SerialNumber", res_sys.get("SerialNumber", "SN inconnu")
+            )
+        else:
+            raise RuntimeError("Erreur de récupération SYSTEM PROPERTY")
+
+        # Haute Disponibilité
+        res_ha = client.send_command("HA INFO")
+        print(
+            f"[{ip}] HA : ret={res_ha.ret}, code={res_ha.code}, msg={res_ha.msg}"
+        )
+        if res_ha.ret == 200 and res_ha.code == "01700500":
+            result["HA"] = "HA non initialisée"
+        elif res_ha and res_ha.data:
+            result["HA"] = res_ha.data.get("Result", {}).get(
+                "Local", "État HA indisponible"
+            )
+        else:
+            result["HA"] = (
+                f"Erreur HA : {res_ha.msg} (ret={res_ha.ret}, code={res_ha.code})"
+            )
+
+       # 3. Partie SSH
+        res_hostname = connexion_ssh(
+            hostname=ip,
+            user=user,
+            passwd=password,
+            commande='grep "^SystemName=" /usr/Firewall/System/global | cut -d= -f2',
+            port_ssh=port_ssh,
+        )
+        result["Nom"] = res_hostname if res_hostname else "Inconnu"
+
+        res_licence = connexion_ssh(
+            hostname=ip,
+            user=user,
+            passwd=password,
+            commande='getlicence | grep Update=',
+            port_ssh=port_ssh,
+        )
+        result["Licence"] = res_licence 
+
+        if res_hostname.startswith("Erreur SSH") or res_licence.startswith("Erreur SSH"):
+            result["Statut"] = "PARTIEL (SSH KO)"
+            result["Detail Erreur"] = f"Nom: {res_hostname} | Licence: {res_licence}"
+        else:
+            result["Statut"] = "OK"
+
+    finally:
+        # Déconnexion propre même en cas d'erreur
+        if client:
+            try:
+                client.disconnect()
+            except Exception:
+                pass
+        
+    print(
+        f"[{result['Statut']}] {ip} -> "
+        f"Nom={result['Nom']} | Model={result['Model']} | "
+        f"SN={result['SN']} | Licence={result['Licence']}"
+    )
+    return result
+
+
+def generate_excel_report(results):
+    """Génère le rapport Excel avec onglet Synthèse et onglet Inventaire."""
+    REPORT_DIR.mkdir(parents=True, exist_ok=True)
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    xlsx_file = REPORT_DIR / f"inventaire_stormshield_{timestamp}.xlsx"
+
+    df = pd.DataFrame(results)
+
+    ok_count = int((df["Statut"] == "OK").sum())
+    partial_count = int((df["Statut"] == "PARTIEL (SSH KO)").sum())
+    error_count = len(results) - ok_count - partial_count
+    report_date = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    summary = pd.DataFrame([
+        {"Indicateur": "Date de l'audit", "Valeur": report_date},
+        {"Indicateur": "Total pare-feu", "Valeur": len(results)},
+        {"Indicateur": "Succès complet (API + SSH)", "Valeur": ok_count},
+        {"Indicateur": "Partiel (API OK / SSH KO)", "Valeur": partial_count},
+        {"Indicateur": "Échecs", "Valeur": error_count},
+    ])
+
+    with pd.ExcelWriter(xlsx_file, engine="openpyxl") as writer:
+        summary.to_excel(writer, sheet_name="Synthese", index=False)
+        df.to_excel(writer, sheet_name="Inventaire_FW", index=False)
+
+        # Ajustement automatique de la largeur des colonnes
+        for sheet_name in ("Synthese", "Inventaire_FW"):
+            worksheet = writer.sheets[sheet_name]
+            for column_cells in worksheet.columns:
+                max_length = max(
+                    len(str(cell.value or "")) for cell in column_cells
+                )
+                worksheet.column_dimensions[
+                    column_cells[0].column_letter
+                ].width = min(max_length + 3, 55)
+
+    print(f"\nRapport Excel généré : {xlsx_file}")
+
+def launcher():
+    """Point d'entrée principal avec saisie interactive des pare-feu."""
+    print("=== AUDIT INVENTAIRE STORMSHIELD ===\n")
+
+    liste_firewalls = []
+
+    while True:
+        ip_fw = input("Saisir l'adresse IP : ").strip()
+        if not ip_fw:
+            print("L'adresse IP ne peut pas être vide.\n")
+            continue
+
+        port_web_input = input("Saisir le port web (Entrée pour 443) : ").strip()
+        port_web = int(port_web_input) if port_web_input.isdigit() else 443
+
+        port_ssh_input = input("Saisir le port SSH (Entrée pour 22) : ").strip()
+        port_ssh = int(port_ssh_input) if port_ssh_input.isdigit() else 22
+
+        user = input("User : ").strip()
+        passwd = getpass.getpass("Password : ")
+
+        liste_firewalls.append({
+            "ip": ip_fw,
+            "port": port_web,
+            "user": user,
+            "password": passwd,
+            "port_ssh": port_ssh,
+        })
+        print(f"-> Boîtier {ip_fw} ajouté ({len(liste_firewalls)} au total).\n")
+
+        choice = input("Ajouter un autre FW ? (Entrée pour continuer / taper 'ok' pour lancer) : ").strip().lower()
+        if choice == "ok":
+            break
+
+    if not liste_firewalls:
+        print("La liste 'liste_firewalls' est vide.")
+        return
+
+    print(f"\nDébut du traitement de {len(liste_firewalls)} boîtier(s)...\n")
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+        results = list(executor.map(traiter_firewall, liste_firewalls))
+
+    generate_excel_report(results)
+
+if __name__ == "__main__":
+    launcher()
